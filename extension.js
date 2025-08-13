@@ -22,21 +22,26 @@
  * IN THE SOFTWARE.
  */
 
-const {Gtk, Gdk, Gio, Clutter, St, GObject, GLib} = imports.gi;
+import {Extension, gettext} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-const MessageTray = imports.ui.messageTray;
-const ByteArray = imports.byteArray;
-const Main = imports.ui.main;
-const PanelMenu = imports.ui.panelMenu;
-const PopupMenu = imports.ui.popupMenu;
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import St from 'gi://St';
+import Clutter from 'gi://Clutter';
 
-const ExtensionUtils = imports.misc.extensionUtils;
-const Extension = ExtensionUtils.getCurrentExtension();
-const Convenience = Extension.imports.convenience;
+const _ = gettext;
 
-const Gettext = imports.gettext.domain(Extension.uuid);
-const _ = Gettext.gettext;
-
+// For compatibility with different GNOME versions for ByteArray handling
+function bytesToString(bytes) {
+    if (bytes instanceof Uint8Array) {
+        return new TextDecoder().decode(bytes);
+    }
+    return bytes.toString();
+}
 
 // A simple asynchronous read loop
 function readOutput(stream, lineBuffer) {
@@ -53,33 +58,20 @@ function readOutput(stream, lineBuffer) {
         }
     });
 }
+
 var TunnelIndicator = GObject.registerClass(
     class TunnelIndicator extends PanelMenu.Button{
-        _init(){
-            super._init(St.Align.START);
-            this._settings = Convenience.getSettings();
+        _init(extension){
+            super._init(0.0, 'Tunnel Indicator', false);
+            this._extension = extension;
+            this._settings = extension.getSettings();
             this._isActive = null;
 
-            /* Icon indicator */
-            let theme = Gtk.IconTheme.get_default();
-            if (theme == null) {
-                // Workaround due to lazy initialization on wayland
-                // as proposed by @fmuellner in GNOME mutter issue #960
-                theme = new Gtk.IconTheme();
-                theme.set_custom_theme(St.Settings.get().gtk_icon_theme);
-            }
-            theme.append_search_path(
-                Extension.dir.get_child('icons').get_path());
-
             let box = new St.BoxLayout();
-            let label = new St.Label({text: 'Button',
-                                      y_expand: true,
-                                      y_align: Clutter.ActorAlign.CENTER });
-            //box.add(label);
             this.icon = new St.Icon({style_class: 'system-status-icon'});
-            //this._update();
-            box.add(this.icon);
+            box.add_child(this.icon);
             this.add_child(box);
+
             /* Start Menu */
             this.TunnelSwitch = new PopupMenu.PopupSwitchMenuItem(
                 _('Tunnels status'),
@@ -88,19 +80,21 @@ var TunnelIndicator = GObject.registerClass(
             this.tunnels_section = new PopupMenu.PopupMenuSection();
             this.menu.addMenuItem(this.tunnels_section);
             this.tunnels_section.addMenuItem(this.TunnelSwitch);
+            
             /* Separator */
             this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-            /* Setings */
+            
+            /* Settings */
             this.settingsMenuItem = new PopupMenu.PopupMenuItem(_("Settings"));
             this.settingsMenuItem.connect('activate', () => {
-                ExtensionUtils.openPrefs();
+                this._extension.openPreferences();
             });
             this.menu.addMenuItem(this.settingsMenuItem);
+            
             /* Init */
             this._sourceId = 0;
             this._settingsChanged();
-            this._settings.connect('changed',
-                                   this._settingsChanged.bind(this));
+            this._settings.connect('changed', this._settingsChanged.bind(this));
         }
 
         _loadConfiguration(){
@@ -111,13 +105,15 @@ var TunnelIndicator = GObject.registerClass(
             }else if (this._checktime > 600){
                 this._checktime = 600;
             }
-            this._darkthem = this._getValue('darktheme')
+            this._darktheme = this._getValue('darktheme');
             this._tunnelsSwitches = [];
-            this.tunnels_section.actor.hide();
+            
+            // Clear existing menu items
             if(this.tunnels_section.numMenuItems > 0){
                 this.tunnels_section.removeAll();
             }
-            this._tunnels.forEach((item, index, array)=>{
+            
+            this._tunnels.forEach((item, index, array) => {
                 let [name, tunnel] = item.split('|');
                 let tunnelSwitch = new PopupMenu.PopupSwitchMenuItem(
                     name,
@@ -126,13 +122,12 @@ var TunnelIndicator = GObject.registerClass(
                 tunnelSwitch.connect('toggled', this._toggleSwitch.bind(this)); 
                 this._tunnelsSwitches.push(tunnelSwitch);
                 this.tunnels_section.addMenuItem(tunnelSwitch);
-                this.tunnels_section.actor.show();
             });
         }
 
         _checkStatus(){
             let isActive = false;
-            this._tunnelsSwitches.forEach((tunnelSwitch)=>{
+            this._tunnelsSwitches.forEach((tunnelSwitch) => {
                 if(tunnelSwitch.state){
                     isActive = true;
                 }
@@ -146,24 +141,15 @@ var TunnelIndicator = GObject.registerClass(
         _executeCommandAsync(command){
             try {
                 let [, pid, stdin, stdout, stderr] = GLib.spawn_async_with_pipes(
-                    // Working directory, passing %null to use the parent's
-                    null,
-                    // An array of arguments
-                    command,
-                    // Process ENV, passing %null to use the parent's
-                    null,
-                    // Flags; we need to use PATH so `ls` can be found and also need to know
-                    // when the process has finished to check the output and status.
+                    null, // Working directory
+                    command, // Command array
+                    null, // Process ENV
                     GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.DO_NOT_REAP_CHILD,
-                    // Child setup function
-                    null
+                    null // Child setup function
                 );
 
-                // Any unsused streams still have to be closed explicitly, otherwise the
-                // file descriptors may be left open
                 GLib.close(stdin);
 
-                // Okay, now let's get output stream for `stdout`
                 let stdoutStream = new Gio.DataInputStream({
                     base_stream: new Gio.UnixInputStream({
                         fd: stdout,
@@ -172,11 +158,9 @@ var TunnelIndicator = GObject.registerClass(
                     close_base_stream: true
                 });
 
-                // We'll read the output asynchronously to avoid blocking the main thread
                 let stdoutLines = [];
                 readOutput(stdoutStream, stdoutLines);
 
-                // We want the real error from `stderr`, so we'll have to do the same here
                 let stderrStream = new Gio.DataInputStream({
                     base_stream: new Gio.UnixInputStream({
                         fd: stderr,
@@ -188,15 +172,12 @@ var TunnelIndicator = GObject.registerClass(
                 let stderrLines = [];
                 readOutput(stderrStream, stderrLines);
 
-                // Watch for the process to finish, being sure to set a lower priority than
-                // we set for the read loop, so we get all the output
                 GLib.child_watch_add(GLib.PRIORITY_DEFAULT_IDLE, pid, (pid, status) => {
                     if (status === 0) {
                         log(stdoutLines.join('\n'));
                     } else {
                         logError(new Error(stderrLines.join('\n')));
                     }
-                    // Ensure we close the remaining streams and process
                     stdoutStream.close(null);
                     GLib.spawn_close_pid(pid);
                     this._update();
@@ -215,18 +196,19 @@ var TunnelIndicator = GObject.registerClass(
                 if(value){
                     acommand = ['ssh'].concat(command.split(' '));
                 }else{
-                    let pid = ByteArray.toString(out).split('\n')[0];
+                    let pid = bytesToString(out).split('\n')[0];
                     acommand = ['kill', pid];
                 }
-                this._executeCommandAsync(acommand, this._update);
+                this._executeCommandAsync(acommand);
             }
         }
+        
         _getValue(keyName){
             return this._settings.get_value(keyName).deep_unpack();
         }
 
         _update(){
-            this._tunnelsSwitches.forEach((tunnelSwitch, index, array)=>{
+            this._tunnelsSwitches.forEach((tunnelSwitch, index, array) => {
                 try{
                     const tunnel = tunnelSwitch.label.name;
                     const command = `pgrep -f "ssh ${tunnel}"`;
@@ -246,17 +228,17 @@ var TunnelIndicator = GObject.registerClass(
 
         _set_icon_indicator(active){
             let darktheme = this._getValue('darktheme');
-            let theme_string = (darktheme?'dark': 'light');
-            let status_string = (active?'active':'paused')
+            let theme_string = (darktheme ? 'dark' : 'light');
+            let status_string = (active ? 'active' : 'paused');
             let icon_string = 'tunnel-' + status_string + '-' + theme_string;
             this.icon.set_gicon(this._get_icon(icon_string));
         }
 
         _get_icon(icon_name){
-            let base_icon = Extension.path + '/icons/' + icon_name;
-            let file_icon = Gio.File.new_for_path(base_icon + '.png')
+            let base_icon = this._extension.dir.get_path() + '/icons/' + icon_name;
+            let file_icon = Gio.File.new_for_path(base_icon + '.png');
             if(file_icon.query_exists(null) == false){
-                file_icon = Gio.File.new_for_path(base_icon + '.svg')
+                file_icon = Gio.File.new_for_path(base_icon + '.svg');
             }
             if(file_icon.query_exists(null) == false){
                 return null;
@@ -284,18 +266,22 @@ var TunnelIndicator = GObject.registerClass(
     }
 );
 
-let tunnelIndicator;
+export default class TunnelIndicatorExtension extends Extension {
+    constructor(metadata) {
+        super(metadata);
+        this._indicator = null;
+    }
 
-function init(){
-    Convenience.initTranslations();
-}
+    enable() {
+        this._indicator = new TunnelIndicator(this);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
+    }
 
-function enable(){
-    tunnelIndicator = new TunnelIndicator();
-    Main.panel.addToStatusArea('tunnelIndicator', tunnelIndicator, 0, 'right');
-}
-
-function disable() {
-    tunnelIndicator.disableUpdate();
-    tunnelIndicator.destroy();
+    disable() {
+        if (this._indicator) {
+            this._indicator.disableUpdate();
+            this._indicator.destroy();
+            this._indicator = null;
+        }
+    }
 }
